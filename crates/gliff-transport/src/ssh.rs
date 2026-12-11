@@ -34,9 +34,10 @@ pub struct SshStream {
 }
 
 /// Spawn ssh. Compression is off (video is already compressed), the socket
-/// asks for low-latency queuing, and unknown host keys are accepted unless
-/// ssh config says otherwise. stderr is inherited so server logs reach the
-/// client's terminal.
+/// asks for low-latency queuing, unknown host keys are accepted unless ssh
+/// config says otherwise, and SSH keepalives detect a silent dropout so the
+/// client can reconnect and the remote releases held keys. stderr is
+/// inherited so server logs reach the client's terminal.
 pub fn spawn_ssh(target: &SshTarget) -> std::io::Result<SshStream> {
     let mut cmd = ssh_command(target);
     cmd.stdin(std::process::Stdio::piped());
@@ -60,7 +61,13 @@ fn ssh_command(target: &SshTarget) -> Command {
         .arg("Compression=no")
         .arg("-o")
         .arg("IPQoS=lowdelay")
-        .args(&target.ssh_args);
+        .args(&target.ssh_args)
+        // After the caller's args: OpenSSH keeps the first value of an
+        // option, so a keepalive setting in `ssh_args` still wins.
+        .arg("-o")
+        .arg("ServerAliveInterval=5")
+        .arg("-o")
+        .arg("ServerAliveCountMax=3");
     // No terminal to answer the host-key prompt: trust a host on first
     // connect, as typing "yes" would. A changed key still fails. Only when
     // the user's ssh config leaves the default, since -o would override it.
