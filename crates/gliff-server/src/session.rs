@@ -1,5 +1,6 @@
 //! One client session: output setup, the capture/encode/send loop, and input.
 
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::os::fd::AsFd;
 use std::path::PathBuf;
@@ -15,7 +16,7 @@ use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardMsg, Codec, Greeting,
     OutputInfo as ProtoOutput, Rect, ServerMsg, SessionInfo, VideoPipeline, ERROR_NO_CHROMA,
-    ERROR_NO_CODEC, ERROR_VERSION, PROTOCOL_VERSION,
+    ERROR_NO_CODEC, ERROR_VERSION, FEATURE_CLIENT_KEY_REPEAT, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Jobs;
@@ -170,7 +171,8 @@ where
         cap_tx,
     )?;
 
-    let input = start_input(&cfg.target, &output.name, &keymap)?;
+    let client_key_repeat = caps.features.iter().any(|f| f == FEATURE_CLIENT_KEY_REPEAT);
+    let input = start_input(&cfg.target, &output.name, &keymap, client_key_repeat)?;
     input.send(output.logical_extent()).ok();
     if output.is_headless() {
         // Focus follows the pointer, so put it on the new screen right away:
@@ -250,15 +252,34 @@ where
         base_chroma: chroma,
         sent_fps_cap: start_fps,
         cursor_shape_id: 0,
+        key_watchdog: KeyWatchdog::new(Instant::now()),
     };
 
     loop {
+        let watchdog_wake = session.key_watchdog.next_wake();
         let flow = tokio::select! {
             msg = msg_rx.recv() => match msg {
-                Some(Inbound::Msg(msg)) => session.on_client_msg(msg).await?,
-                Some(Inbound::Clipboard(msg, payload)) => {
-                    clipboard.on_peer_msg(msg, payload);
-                    ControlFlow::Continue(())
+                Some(first) => {
+                    let mut flow = session.on_inbound(first, &clipboard).await?;
+                    // Drain any already-buffered client messages (such as a
+                    // Key release that arrived in the same TCP read as its
+                    // press) before encoding the next frame, so encoding does
+                    // not stretch the press-to-release gap.
+                    let mut drained = 0;
+                    while flow.is_continue() && drained < 64 {
+                        match msg_rx.try_recv() {
+                            Ok(next) => {
+                                flow = session.on_inbound(next, &clipboard).await?;
+                                drained += 1;
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => break,
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                tracing::info!("client disconnected");
+                                flow = ControlFlow::Break(());
+                            }
+                        }
+                    }
+                    flow
                 }
                 None => {
                     tracing::info!("client disconnected");
@@ -287,6 +308,28 @@ where
                 // socket, not the byte cap, was the bottleneck.
                 if elapsed > session.frame_interval() {
                     session.ctl.note_writer_blocked();
+                }
+                ControlFlow::Continue(())
+            }
+            // Held-key liveness watchdog: while any key is held, probe a
+            // silent client with a Ping and release all keys if it stays gone
+            // (e.g. a half-open SSH connection).
+            _ = async {
+                    if let Some(wake) = watchdog_wake {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;
+                    }
+                },
+                if watchdog_wake.is_some() =>
+            {
+                match session.key_watchdog.poll(Instant::now()) {
+                    WatchdogAction::SendPing => {
+                        session.writer.send(ServerMsg::Ping { t: now_ms() }, Vec::new());
+                    }
+                    WatchdogAction::ReleaseAll => {
+                        tracing::warn!("client silent while keys were held; releasing all keys");
+                        session.inject(InputCmd::ReleaseAll);
+                    }
+                    WatchdogAction::None => {}
                 }
                 ControlFlow::Continue(())
             }
@@ -477,6 +520,7 @@ struct Session {
     /// still reaches the client.
     sent_fps_cap: u32,
     cursor_shape_id: u32,
+    key_watchdog: KeyWatchdog,
 }
 
 /// The session-wide fps ceiling; ladder levels cap below it.
@@ -493,6 +537,21 @@ const FIRST_FRAME_DEADLINE: Duration = Duration::from_millis(700);
 const START_LEVEL: usize = 1;
 
 impl Session {
+    async fn on_inbound(
+        &mut self,
+        inbound: Inbound,
+        clipboard: &Bridge,
+    ) -> Result<ControlFlow<()>> {
+        self.key_watchdog.on_activity(Instant::now());
+        match inbound {
+            Inbound::Msg(msg) => self.on_client_msg(msg).await,
+            Inbound::Clipboard(msg, payload) => {
+                clipboard.on_peer_msg(msg, payload);
+                Ok(ControlFlow::Continue(()))
+            }
+        }
+    }
+
     async fn on_client_msg(&mut self, msg: ClientMsg) -> Result<ControlFlow<()>> {
         match msg {
             ClientMsg::Bye => return Ok(ControlFlow::Break(())),
@@ -556,10 +615,14 @@ impl Session {
                     self.next_refine_at = Instant::now();
                 }
             }
-            ClientMsg::Key { keycode, pressed } => self.inject(InputCmd::Key {
-                code: keycode,
-                pressed,
-            }),
+            ClientMsg::Key { keycode, pressed } => {
+                self.key_watchdog.on_key(keycode, pressed, Instant::now());
+                self.inject(InputCmd::Key {
+                    code: keycode,
+                    pressed,
+                });
+            }
+            ClientMsg::KeyRepeat { keycode } => self.inject(InputCmd::KeyRepeat { code: keycode }),
             ClientMsg::PointerMotion { x, y } => self.inject(InputCmd::Motion { x, y }),
             ClientMsg::PointerButton { button, pressed } => {
                 self.inject(InputCmd::Button { button, pressed })
@@ -1646,10 +1709,153 @@ fn start_capture(
     Ok(Capturer::start(cc, sink)?)
 }
 
-fn start_input(target: &Target, output: &str, keymap: &str) -> Result<Input> {
+fn start_input(
+    target: &Target,
+    output: &str,
+    keymap: &str,
+    disable_key_repeat: bool,
+) -> Result<Input> {
     let mut ic = InputConfig::new(output.to_string());
     ic.target = target.clone();
     ic.keymap = (!keymap.is_empty()).then(|| keymap.to_string());
-    tracing::debug!(bytes = keymap.len(), "client keymap");
+    ic.disable_key_repeat = disable_key_repeat;
+    tracing::debug!(bytes = keymap.len(), disable_key_repeat, "client keymap");
     Ok(Input::start(ic, Box::new(|_| {}))?)
+}
+
+/// How long a client may stay silent while holding a key before we probe it
+/// with a `ServerMsg::Ping`, and before we release all held keys as a safety
+/// net against a silently dead SSH connection.
+const KEY_WATCHDOG_PING: Duration = Duration::from_secs(2);
+const KEY_WATCHDOG_RELEASE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchdogAction {
+    None,
+    SendPing,
+    ReleaseAll,
+}
+
+/// Tracks held keys and client liveness so a half-open SSH connection cannot
+/// leave keys stuck down on the remote compositor.
+struct KeyWatchdog {
+    held: BTreeSet<u32>,
+    last_activity: Instant,
+    ping_sent: bool,
+}
+
+impl KeyWatchdog {
+    fn new(now: Instant) -> Self {
+        Self {
+            held: BTreeSet::new(),
+            last_activity: now,
+            ping_sent: false,
+        }
+    }
+
+    fn on_activity(&mut self, now: Instant) {
+        self.last_activity = now;
+        self.ping_sent = false;
+    }
+
+    fn on_key(&mut self, code: u32, pressed: bool, now: Instant) {
+        self.on_activity(now);
+        if pressed {
+            self.held.insert(code);
+        } else {
+            self.held.remove(&code);
+        }
+    }
+
+    fn next_wake(&self) -> Option<Instant> {
+        if self.held.is_empty() {
+            return None;
+        }
+        let delay = if self.ping_sent {
+            KEY_WATCHDOG_RELEASE
+        } else {
+            KEY_WATCHDOG_PING
+        };
+        Some(self.last_activity + delay)
+    }
+
+    fn poll(&mut self, now: Instant) -> WatchdogAction {
+        if self.held.is_empty() {
+            return WatchdogAction::None;
+        }
+        if now >= self.last_activity + KEY_WATCHDOG_RELEASE {
+            self.held.clear();
+            self.ping_sent = false;
+            WatchdogAction::ReleaseAll
+        } else if !self.ping_sent && now >= self.last_activity + KEY_WATCHDOG_PING {
+            self.ping_sent = true;
+            WatchdogAction::SendPing
+        } else {
+            WatchdogAction::None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_watchdog_is_disarmed_when_no_keys_are_held() {
+        let t0 = Instant::now();
+        let mut wd = KeyWatchdog::new(t0);
+        assert!(wd.next_wake().is_none());
+        assert_eq!(wd.poll(t0 + Duration::from_secs(10)), WatchdogAction::None);
+
+        wd.on_key(30, true, t0);
+        assert!(wd.next_wake().is_some());
+        wd.on_key(30, false, t0 + Duration::from_millis(50));
+        assert!(wd.next_wake().is_none());
+    }
+
+    #[test]
+    fn key_watchdog_pings_then_releases_silent_client() {
+        let t0 = Instant::now();
+        let mut wd = KeyWatchdog::new(t0);
+        wd.on_key(42, true, t0);
+        assert_eq!(wd.next_wake(), Some(t0 + KEY_WATCHDOG_PING));
+        assert_eq!(
+            wd.poll(t0 + KEY_WATCHDOG_PING - Duration::from_millis(1)),
+            WatchdogAction::None
+        );
+
+        assert_eq!(wd.poll(t0 + KEY_WATCHDOG_PING), WatchdogAction::SendPing);
+        assert_eq!(wd.next_wake(), Some(t0 + KEY_WATCHDOG_RELEASE));
+        // Second poll before release deadline does not resend a ping.
+        assert_eq!(
+            wd.poll(t0 + KEY_WATCHDOG_PING + Duration::from_millis(500)),
+            WatchdogAction::None
+        );
+
+        assert_eq!(
+            wd.poll(t0 + KEY_WATCHDOG_RELEASE),
+            WatchdogAction::ReleaseAll
+        );
+        assert!(wd.next_wake().is_none());
+    }
+
+    #[test]
+    fn key_watchdog_resets_when_client_answers_ping() {
+        let t0 = Instant::now();
+        let mut wd = KeyWatchdog::new(t0);
+        wd.on_key(42, true, t0);
+        assert_eq!(wd.poll(t0 + KEY_WATCHDOG_PING), WatchdogAction::SendPing);
+
+        // Client replies with a Pong (or any message): key stays held and the
+        // watchdog schedules a fresh ping instead of releasing at the original
+        // deadline.
+        let t1 = t0 + KEY_WATCHDOG_PING + Duration::from_millis(100);
+        wd.on_activity(t1);
+        assert_eq!(wd.next_wake(), Some(t1 + KEY_WATCHDOG_PING));
+        assert_eq!(
+            wd.poll(t1 + KEY_WATCHDOG_PING - Duration::from_millis(1)),
+            WatchdogAction::None
+        );
+        assert_eq!(wd.poll(t0 + KEY_WATCHDOG_RELEASE), WatchdogAction::SendPing);
+    }
 }

@@ -958,6 +958,7 @@ fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
     s.cursor.borrow_mut().take();
     set_stats(ui, s, "");
     if is_active(ui, s) {
+        ui.pressed_keys.borrow_mut().clear();
         ui.frame.clear();
         ui.video.set_cursor(None);
     }
@@ -1532,9 +1533,9 @@ fn release_pressed_keys(ui: &App) {
     }
 }
 
-/// Record a local key event. Returns false when it should not be forwarded:
-/// an auto-repeat press (the remote compositor repeats on its own) or a
-/// release of a key whose press was never sent.
+/// Record a local key event. Returns true on a real state transition (initial
+/// press or release of a pressed key), and false on a local auto-repeat press
+/// or a release of a key whose press was never sent.
 fn track_key(ui: &App, code: u32, pressed: bool) -> bool {
     let mut keys = ui.pressed_keys.borrow_mut();
     if pressed {
@@ -1580,6 +1581,12 @@ fn install_input_handlers(
                         pressed: true,
                     },
                 );
+            } else if !state.contains(gdk::ModifierType::SUPER_MASK) {
+                // Local auto-repeat: the worker forwards this only when the
+                // server negotiated `client-key-repeat` (and disabled remote
+                // auto-repeat). Skip Super chords so holding a one-shot
+                // compositor bind (e.g. Super+W) never fires it repeatedly.
+                send(&ui, ClientMsg::KeyRepeat { keycode: code });
             }
             glib::Propagation::Stop
         });
