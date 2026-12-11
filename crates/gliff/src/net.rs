@@ -5,6 +5,8 @@
 //! The Vulkan objects live entirely on this worker thread; only dmabuf fds
 //! and plain values cross to the GTK thread.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::mpsc::{Sender as StdSender, SyncSender};
 use std::sync::Arc;
@@ -14,7 +16,7 @@ use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardFile,
-    ClipboardMsg, Codec, ServerMsg, VideoPipeline, PROTOCOL_VERSION,
+    ClipboardMsg, Codec, ServerMsg, VideoPipeline, FEATURE_CLIENT_KEY_REPEAT, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Progress;
@@ -23,6 +25,7 @@ use gliff_transport::{spawn_ssh, Framed, SshTarget};
 use gliff_vk::{Decoder, DisplayFrame, Gpu};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{self, unbounded_channel, UnboundedReceiver};
+use tokio::sync::Notify;
 
 use crate::clipboard::{Bridge, ToWorker};
 use crate::keymap::{Keymap, FIRST_KEYMAP_WAIT};
@@ -300,6 +303,7 @@ where
     // estimate is seeded ahead of the first frame ack.
     let mut got_ack = false;
     let mut headless = false;
+    let mut client_key_repeat = false;
     let (mut width, mut height, mut chroma, mut scale_milli, pipeline, mut view, mut fps_cap) = loop {
         match reader.read_msg::<ServerMsg>().await? {
             ServerMsg::HelloAck {
@@ -314,6 +318,7 @@ where
                     );
                 }
                 tracing::debug!(?features, "server features");
+                client_key_repeat = features.iter().any(|f| f == FEATURE_CLIENT_KEY_REPEAT);
                 headless = session.headless;
                 got_ack = true;
             }
@@ -361,40 +366,54 @@ where
         (VideoDecoder::Gpu(_), Some(g)) => g.name.as_str(),
         _ => "cpu",
     };
-    tracing::info!(width, height, scale_milli, decode_on, video = %video_label, "connected");
+    tracing::info!(
+        width,
+        height,
+        scale_milli,
+        decode_on,
+        video = %video_label,
+        client_key_repeat,
+        "connected"
+    );
     let mut logged_first = false;
 
-    // Writes run on their own task, fed by `out_tx`, so reads (draining video)
-    // never block on a write and the two peers cannot deadlock. Both the reader
-    // loop (acks, keyframe requests) and the UI thread (input) feed `out_tx`.
-    let (out_tx, mut out_rx) = unbounded_channel::<(ClientMsg, Bytes)>();
-    let mut writes = tokio::task::spawn_local(async move {
-        while let Some((m, payload)) = out_rx.recv().await {
-            if payload.is_empty() {
-                writer.write_msg(&m).await?;
-            } else {
-                writer.write_msg_with_payloads(&m, &[&payload]).await?;
+    // Writes run on their own task, fed by a prioritized/coalescing queue, so
+    // reads (draining video) never block on a write and interactive input
+    // (especially key releases) never queues behind bulk clipboard chunks or
+    // stale pointer motion during an SSH stall.
+    let outbound = Outbound::new();
+    let mut writes: tokio::task::JoinHandle<gliff_transport::Result<()>> = {
+        let outbound = outbound.clone();
+        tokio::task::spawn_local(async move {
+            loop {
+                let next = outbound.pop();
+                let Some((m, payload)) = next else {
+                    outbound.notified().await;
+                    continue;
+                };
+                if payload.is_empty() {
+                    writer.write_msg(&m).await?;
+                } else {
+                    writer.write_msg_with_payloads(&m, &[&payload]).await?;
+                }
             }
-        }
-        Ok::<(), gliff_transport::Error>(())
-    });
-    // Clipboard transfers write through the same channel, in chunks.
+        })
+    };
+    // Clipboard transfers write through the same queue, in the bulk lane.
     let (clip_out_tx, mut clip_out_rx) = outbound_channel();
     let clipboard = Rc::new(Bridge::new(
         Transfers::new(clip_out_tx, Side::Client),
         status.clone(),
     ));
     {
-        let out_tx = out_tx.clone();
+        let outbound = outbound.clone();
         tokio::task::spawn_local(async move {
             while let Some((m, payload)) = clip_out_rx.recv().await {
-                if out_tx.send((ClientMsg::from(m), payload)).is_err() {
-                    break;
-                }
+                outbound.send(ClientMsg::from(m), payload);
             }
         });
     }
-    // Forward UI input into the same write channel; clipboard commands from
+    // Forward UI input into the same write queue; clipboard commands from
     // the UI go to the bridge. The UI closes its end when it switches to
     // another machine; `ui_gone` then ends this session and, with it, the
     // ssh child. Keymap changes share the task and go first, so a key from
@@ -403,7 +422,7 @@ where
     // Display pixels per stream pixel the UI wants; the main loop applies it.
     let (zoom_tx, mut zoom_rx) = unbounded_channel::<u32>();
     {
-        let out_tx = out_tx.clone();
+        let outbound = outbound.clone();
         let clipboard = clipboard.clone();
         tokio::task::spawn_local(async move {
             let mut follow_keymap = true;
@@ -420,6 +439,9 @@ where
                         ClientMsg::Keymap { keymap: text }
                     }
                     cmd = input.recv() => match cmd {
+                        Some(ToWorker::Send(ClientMsg::KeyRepeat { .. })) if !client_key_repeat => {
+                            continue;
+                        }
                         Some(ToWorker::Send(m)) => m,
                         Some(ToWorker::Zoom(z)) => {
                             let _ = zoom_tx.send(z.max(1));
@@ -432,9 +454,7 @@ where
                         None => break,
                     },
                 };
-                if out_tx.send((msg, Bytes::new())).is_err() {
-                    return;
-                }
+                outbound.send(msg, Bytes::new());
             }
             let _ = ui_gone_tx.send(());
         });
@@ -488,7 +508,7 @@ where
                         }
                     },
                     VideoDecoder::Cpu(_) => {
-                        let _ = out_tx.send((ClientMsg::RequestKeyframe, Bytes::new()));
+                        outbound.send(ClientMsg::RequestKeyframe, Bytes::new());
                         None
                     }
                 };
@@ -596,13 +616,13 @@ where
                 };
                 let dec_ms = t0.elapsed().as_secs_f32() * 1000.0;
                 // Ack immediately so the server keeps pacing.
-                let _ = out_tx.send((
+                outbound.send(
                     ClientMsg::FrameAck {
                         frame_id,
                         decoded_at_ms: now_ms(),
                     },
                     Bytes::new(),
-                ));
+                );
                 match decoded {
                     Ok(Some(frame)) => {
                         if !logged_first {
@@ -651,7 +671,7 @@ where
                     Err(e) => {
                         tracing::warn!(error = %e, "decode error; requesting keyframe");
                         in_decoder.clear();
-                        let _ = out_tx.send((ClientMsg::RequestKeyframe, Bytes::new()));
+                        outbound.send(ClientMsg::RequestKeyframe, Bytes::new());
                     }
                 }
             }
@@ -703,7 +723,7 @@ where
                 });
             }
             ServerMsg::Ping { t } => {
-                let _ = out_tx.send((ClientMsg::Pong { t }, Bytes::new()));
+                outbound.send(ClientMsg::Pong { t }, Bytes::new());
             }
             ServerMsg::CursorPos { .. } | ServerMsg::Pong { .. } => {}
             ServerMsg::Error { code, message, .. } if is_incompatible(code) => {
@@ -757,4 +777,307 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// Priority and coalescing queue for client→server messages. Interactive input
+/// and control messages always drain ahead of bulk clipboard chunks, trailing
+/// pointer motion is coalesced, and queued key repeats cannot stack up behind
+/// a stalled SSH pipe (and are cancelled when the key is released).
+#[derive(Default)]
+struct ClientQueue {
+    interactive: VecDeque<ClientMsg>,
+    clipboard: VecDeque<(ClientMsg, Bytes)>,
+}
+
+impl ClientQueue {
+    fn push(&mut self, msg: ClientMsg, payload: Bytes) {
+        match &msg {
+            // Clipboard transfers are ordered and reliable: never coalesce,
+            // and keep them behind interactive input so a 256 KiB chunk never
+            // delays a key release.
+            ClientMsg::ClipboardOffer { .. }
+            | ClientMsg::ClipboardRequest { .. }
+            | ClientMsg::ClipboardData { .. }
+            | ClientMsg::ClipboardAck { .. }
+            | ClientMsg::ClipboardAbort { .. } => {
+                self.clipboard.push_back((msg, payload));
+                return;
+            }
+            ClientMsg::PointerMotion { .. } => {
+                // Keep any motion before a queued button/axis so clicks and
+                // scrolls still land where the cursor was; coalesce everything
+                // after it.
+                let after = self
+                    .interactive
+                    .iter()
+                    .rposition(|m| {
+                        matches!(
+                            m,
+                            ClientMsg::PointerButton { .. } | ClientMsg::PointerAxis { .. }
+                        )
+                    })
+                    .map_or(0, |i| i + 1);
+                let mut index = 0;
+                self.interactive.retain(|m| {
+                    let keep = index < after || !matches!(m, ClientMsg::PointerMotion { .. });
+                    index += 1;
+                    keep
+                });
+            }
+            ClientMsg::KeyRepeat { keycode } => {
+                // While the pipe is stalled, keep at most one queued repeat
+                // per keycode since its last key/keymap event so holding a key
+                // cannot build up a burst of repeats.
+                let code = *keycode;
+                let after = self
+                    .interactive
+                    .iter()
+                    .rposition(|m| {
+                        matches!(m, ClientMsg::Key { keycode: k, .. } if *k == code)
+                            || matches!(m, ClientMsg::Keymap { .. })
+                    })
+                    .map_or(0, |i| i + 1);
+                if self
+                    .interactive
+                    .iter()
+                    .skip(after)
+                    .any(|m| matches!(m, ClientMsg::KeyRepeat { keycode: k } if *k == code))
+                {
+                    return;
+                }
+            }
+            ClientMsg::Key {
+                keycode,
+                pressed: false,
+            } => {
+                // Releasing a key cancels any unsent repeats still queued for
+                // the current press.
+                let code = *keycode;
+                let after = self
+                    .interactive
+                    .iter()
+                    .rposition(|m| {
+                        matches!(
+                            m,
+                            ClientMsg::Key {
+                                keycode: k,
+                                pressed: true
+                            } if *k == code
+                        )
+                    })
+                    .map_or(0, |i| i + 1);
+                let mut index = 0;
+                self.interactive.retain(|m| {
+                    let keep = index < after
+                        || !matches!(m, ClientMsg::KeyRepeat { keycode: k } if *k == code);
+                    index += 1;
+                    keep
+                });
+            }
+            ClientMsg::Resize { .. } => {
+                self.interactive
+                    .retain(|m| !matches!(m, ClientMsg::Resize { .. }));
+            }
+            ClientMsg::RequestKeyframe => {
+                if self
+                    .interactive
+                    .iter()
+                    .any(|m| matches!(m, ClientMsg::RequestKeyframe))
+                {
+                    return;
+                }
+            }
+            ClientMsg::Pong { .. } => {
+                self.interactive
+                    .retain(|m| !matches!(m, ClientMsg::Pong { .. }));
+            }
+            _ => {}
+        }
+        self.interactive.push_back(msg);
+    }
+
+    fn pop(&mut self) -> Option<(ClientMsg, Bytes)> {
+        if let Some(msg) = self.interactive.pop_front() {
+            return Some((msg, Bytes::new()));
+        }
+        self.clipboard.pop_front()
+    }
+}
+
+#[derive(Clone)]
+struct Outbound {
+    queue: Rc<RefCell<ClientQueue>>,
+    notify: Rc<Notify>,
+}
+
+impl Outbound {
+    fn new() -> Self {
+        Self {
+            queue: Rc::new(RefCell::new(ClientQueue::default())),
+            notify: Rc::new(Notify::new()),
+        }
+    }
+
+    fn send(&self, msg: ClientMsg, payload: Bytes) {
+        self.queue.borrow_mut().push(msg, payload);
+        self.notify.notify_one();
+    }
+
+    fn pop(&self) -> Option<(ClientMsg, Bytes)> {
+        self.queue.borrow_mut().pop()
+    }
+
+    async fn notified(&self) {
+        self.notify.notified().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drain(q: &mut ClientQueue) -> Vec<ClientMsg> {
+        let mut out = Vec::new();
+        while let Some((m, _)) = q.pop() {
+            out.push(m);
+        }
+        out
+    }
+
+    #[test]
+    fn interactive_input_jumps_ahead_of_queued_clipboard_chunks() {
+        let mut q = ClientQueue::default();
+        q.push(
+            ClientMsg::ClipboardData {
+                id: 1,
+                offset: 0,
+                data_len: 4,
+                done: false,
+            },
+            Bytes::from_static(b"abcd"),
+        );
+        q.push(
+            ClientMsg::ClipboardData {
+                id: 1,
+                offset: 4,
+                data_len: 4,
+                done: true,
+            },
+            Bytes::from_static(b"efgh"),
+        );
+        q.push(
+            ClientMsg::Key {
+                keycode: 30,
+                pressed: false,
+            },
+            Bytes::new(),
+        );
+        assert_eq!(
+            drain(&mut q),
+            vec![
+                ClientMsg::Key {
+                    keycode: 30,
+                    pressed: false
+                },
+                ClientMsg::ClipboardData {
+                    id: 1,
+                    offset: 0,
+                    data_len: 4,
+                    done: false
+                },
+                ClientMsg::ClipboardData {
+                    id: 1,
+                    offset: 4,
+                    data_len: 4,
+                    done: true
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn pointer_motion_coalesces_without_crossing_clicks() {
+        let mut q = ClientQueue::default();
+        q.push(ClientMsg::PointerMotion { x: 1.0, y: 1.0 }, Bytes::new());
+        q.push(ClientMsg::PointerMotion { x: 2.0, y: 2.0 }, Bytes::new());
+        q.push(
+            ClientMsg::PointerButton {
+                button: 0x110,
+                pressed: true,
+            },
+            Bytes::new(),
+        );
+        q.push(ClientMsg::PointerMotion { x: 3.0, y: 3.0 }, Bytes::new());
+        q.push(ClientMsg::PointerMotion { x: 4.0, y: 4.0 }, Bytes::new());
+        assert_eq!(
+            drain(&mut q),
+            vec![
+                ClientMsg::PointerMotion { x: 2.0, y: 2.0 },
+                ClientMsg::PointerButton {
+                    button: 0x110,
+                    pressed: true
+                },
+                ClientMsg::PointerMotion { x: 4.0, y: 4.0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn key_repeats_coalesce_and_cancel_on_release() {
+        let mut q = ClientQueue::default();
+        // Repeats while key 30 is held coalesce to a single queued entry.
+        q.push(ClientMsg::KeyRepeat { keycode: 30 }, Bytes::new());
+        q.push(ClientMsg::KeyRepeat { keycode: 30 }, Bytes::new());
+        q.push(ClientMsg::KeyRepeat { keycode: 30 }, Bytes::new());
+        assert_eq!(q.interactive.len(), 1);
+
+        // Releasing key 30 cancels its unsent repeat, leaving only the release.
+        q.push(
+            ClientMsg::Key {
+                keycode: 30,
+                pressed: false,
+            },
+            Bytes::new(),
+        );
+        assert_eq!(
+            drain(&mut q),
+            vec![ClientMsg::Key {
+                keycode: 30,
+                pressed: false
+            }]
+        );
+    }
+
+    #[test]
+    fn keymap_and_key_ordering_is_preserved() {
+        let mut q = ClientQueue::default();
+        q.push(
+            ClientMsg::Keymap {
+                keymap: "fr".into(),
+            },
+            Bytes::new(),
+        );
+        q.push(
+            ClientMsg::Key {
+                keycode: 16,
+                pressed: true,
+            },
+            Bytes::new(),
+        );
+        q.push(ClientMsg::KeyRepeat { keycode: 16 }, Bytes::new());
+        q.push(ClientMsg::KeyRepeat { keycode: 16 }, Bytes::new());
+        assert_eq!(
+            drain(&mut q),
+            vec![
+                ClientMsg::Keymap {
+                    keymap: "fr".into()
+                },
+                ClientMsg::Key {
+                    keycode: 16,
+                    pressed: true
+                },
+                ClientMsg::KeyRepeat { keycode: 16 },
+            ]
+        );
+    }
 }

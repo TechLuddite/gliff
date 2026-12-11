@@ -33,17 +33,23 @@ pub struct SshStream {
     pub stdout: ChildStdout,
 }
 
-/// Spawn ssh. Compression is off (video is already compressed) and the socket
-/// asks for low-latency queuing. stderr is inherited so server logs reach the
-/// client's terminal.
+/// Spawn ssh. Compression is off (video is already compressed), the socket
+/// asks for low-latency queuing, and SSH keepalives detect a silent dropout
+/// so the client can reconnect and the remote releases held keys. Caller
+/// `ssh_args` come first because OpenSSH honours the first value of an option.
+/// stderr is inherited so server logs reach the client's terminal.
 pub fn spawn_ssh(target: &SshTarget) -> std::io::Result<SshStream> {
     let mut cmd = Command::new("ssh");
     cmd.arg("-T")
+        .args(&target.ssh_args)
         .arg("-o")
         .arg("Compression=no")
         .arg("-o")
         .arg("IPQoS=lowdelay")
-        .args(&target.ssh_args)
+        .arg("-o")
+        .arg("ServerAliveInterval=5")
+        .arg("-o")
+        .arg("ServerAliveCountMax=3")
         .arg(&target.host)
         .arg(&target.server_bin)
         .arg("--stdio")

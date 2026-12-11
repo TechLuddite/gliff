@@ -52,6 +52,7 @@ struct State {
     /// Rebind trigger and motion extent; see [`Binding`].
     binding: Binding,
     keys: KeyState,
+    disable_key_repeat: bool,
     pressed_keys: BTreeSet<u32>,
     pressed_buttons: BTreeSet<u32>,
     quit: bool,
@@ -126,8 +127,8 @@ fn run(
     let seat = Seat::bind(&globals, &qh)?;
 
     let keys = match &cfg.keymap {
-        Some(text) => KeyState::from_text(text)?,
-        None => KeyState::default_us()?,
+        Some(text) => KeyState::from_text_with_repeat(text, cfg.disable_key_repeat)?,
+        None => KeyState::default_us_with_repeat(cfg.disable_key_repeat)?,
     };
     let seat_proxy = seat.wl_seat()?.clone();
     let keyboard = kb_mgr.create_virtual_keyboard(&seat_proxy, &qh, ());
@@ -147,6 +148,7 @@ fn run(
         bound: None,
         binding: Binding::new((1, 1, 1, 0), (1, 1)),
         keys,
+        disable_key_repeat: cfg.disable_key_repeat,
         pressed_keys: BTreeSet::new(),
         pressed_buttons: BTreeSet::new(),
         quit: false,
@@ -306,6 +308,15 @@ impl LoopState for State {
                     self.keyboard.modifiers(dep, lat, lock, group);
                 }
             }
+            InputCmd::KeyRepeat { code } => {
+                // Only pulse keys that are still held and actually repeatable
+                // in the source keymap, so late repeats cannot press a released
+                // key and modifiers/locks can never be toggled.
+                if self.pressed_keys.contains(&code) && self.keys.repeats(code) {
+                    self.keyboard.key(t, code, 0);
+                    self.keyboard.key(t, code, 1);
+                }
+            }
             InputCmd::Motion { x, y } => {
                 let (w, h) = self.binding.extent;
                 let xi = x.clamp(0.0, (w.saturating_sub(1)) as f64).round() as u32;
@@ -352,41 +363,43 @@ impl LoopState for State {
                 }
                 self.pointer.frame();
             }
-            InputCmd::SetKeymap(text) if text == self.keys.text => {}
-            InputCmd::SetKeymap(text) => match KeyState::from_text(&text) {
-                Ok(mut ks) => {
-                    let (dep, lat, lock, group) =
-                        ks.carry_over(&self.keys, self.pressed_keys.iter().copied());
-                    // A new keyboard rather than a new keymap on this one: with
-                    // an input method active (fcitx5 on Omarchy) Hyprland routes
-                    // keys through its keyboard grab, which keeps the first
-                    // keymap it saw from a keyboard and so ignores a re-upload.
-                    let keyboard =
-                        self.kb_mgr
-                            .create_virtual_keyboard(&self.seat_proxy, &self.qh, ());
-                    if let Err(e) = Self::upload_keymap_to(&keyboard, &ks.text) {
-                        keyboard.destroy();
-                        self.emit(InputEvent::Error(e.to_string()));
-                        return;
+            InputCmd::SetKeymap(text) if text == self.keys.source_text => {}
+            InputCmd::SetKeymap(text) => {
+                match KeyState::from_text_with_repeat(&text, self.disable_key_repeat) {
+                    Ok(mut ks) => {
+                        let (dep, lat, lock, group) =
+                            ks.carry_over(&self.keys, self.pressed_keys.iter().copied());
+                        // A new keyboard rather than a new keymap on this one: with
+                        // an input method active (fcitx5 on Omarchy) Hyprland routes
+                        // keys through its keyboard grab, which keeps the first
+                        // keymap it saw from a keyboard and so ignores a re-upload.
+                        let keyboard =
+                            self.kb_mgr
+                                .create_virtual_keyboard(&self.seat_proxy, &self.qh, ());
+                        if let Err(e) = Self::upload_keymap_to(&keyboard, &ks.text) {
+                            keyboard.destroy();
+                            self.emit(InputEvent::Error(e.to_string()));
+                            return;
+                        }
+                        // Held keys belong to a Wayland keyboard, not just its
+                        // XKB state. Release the retiring device before replaying
+                        // them on its replacement, so later key-ups reach their
+                        // owner and retirement cannot release a newly held key.
+                        for &code in &self.pressed_keys {
+                            self.keyboard.key(t, code, 0);
+                        }
+                        self.keyboard.modifiers(0, 0, 0, 0);
+                        let old = std::mem::replace(&mut self.keyboard, keyboard);
+                        self.retired.push((Instant::now(), old));
+                        self.keys = ks;
+                        for &code in &self.pressed_keys {
+                            self.keyboard.key(t, code, 1);
+                        }
+                        self.keyboard.modifiers(dep, lat, lock, group);
                     }
-                    // Held keys belong to a Wayland keyboard, not just its
-                    // XKB state. Release the retiring device before replaying
-                    // them on its replacement, so later key-ups reach their
-                    // owner and retirement cannot release a newly held key.
-                    for &code in &self.pressed_keys {
-                        self.keyboard.key(t, code, 0);
-                    }
-                    self.keyboard.modifiers(0, 0, 0, 0);
-                    let old = std::mem::replace(&mut self.keyboard, keyboard);
-                    self.retired.push((Instant::now(), old));
-                    self.keys = ks;
-                    for &code in &self.pressed_keys {
-                        self.keyboard.key(t, code, 1);
-                    }
-                    self.keyboard.modifiers(dep, lat, lock, group);
+                    Err(e) => self.emit(InputEvent::Error(e.to_string())),
                 }
-                Err(e) => self.emit(InputEvent::Error(e.to_string())),
-            },
+            }
             InputCmd::SetExtent { width, height } => self.binding.set_extent(width, height),
             InputCmd::ReleaseAll => self.release_all(),
             InputCmd::Stop => self.stop(),
@@ -523,6 +536,7 @@ mod tests {
             retired: Vec::new(),
             pointer: ptr_mgr.create_virtual_pointer(Some(&seat_proxy), &qh, ()),
             keys: KeyState::default_us().unwrap(),
+            disable_key_repeat: false,
             pressed_keys: BTreeSet::new(),
             pressed_buttons: BTreeSet::new(),
             ptr_mgr,
@@ -575,6 +589,85 @@ mod tests {
         conn.flush().unwrap();
         assert!(key_requests(&mut peer).is_empty());
         assert!(state.retired.is_empty());
+    }
+
+    #[test]
+    fn key_repeat_pulses_held_repeatable_keys_only() {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let conn = Connection::from_socket(socket).unwrap();
+        let registry_queue = conn.new_event_queue::<Registry>();
+        let registry = conn.display().get_registry(&registry_queue.handle(), ());
+        let queue = conn.new_event_queue::<State>();
+        let qh = queue.handle();
+        let kb_mgr: ZwpVirtualKeyboardManagerV1 = registry.bind(1, 1, &qh, ());
+        let seat_proxy: WlSeat = registry.bind(2, 1, &qh, ());
+        let ptr_mgr: ZwlrVirtualPointerManagerV1 = registry.bind(3, 2, &qh, ());
+        let keyboard = kb_mgr.create_virtual_keyboard(&seat_proxy, &qh, ());
+        let kb_id = keyboard.id().protocol_id();
+        let mut state = State {
+            sink: Box::new(|_| {}),
+            conn: conn.clone(),
+            outputs: Outputs::default(),
+            seat: Seat::default(),
+            qh: qh.clone(),
+            kb_mgr,
+            seat_proxy: seat_proxy.clone(),
+            keyboard,
+            retired: Vec::new(),
+            pointer: ptr_mgr.create_virtual_pointer(Some(&seat_proxy), &qh, ()),
+            keys: KeyState::default_us_with_repeat(true).unwrap(),
+            disable_key_repeat: true,
+            pressed_keys: BTreeSet::new(),
+            pressed_buttons: BTreeSet::new(),
+            ptr_mgr,
+            wl_seat: seat_proxy.clone(),
+            bound: None,
+            binding: Binding::new((1, 1, 1, 0), (1, 1)),
+            quit: false,
+        };
+        state.upload_keymap().unwrap();
+        // An identical SetKeymap is deduplicated even though uploaded text has
+        // repeat stripped.
+        let same_source = state.keys.source_text.clone();
+        state.on_cmd(InputCmd::SetKeymap(same_source));
+        assert_eq!(state.keyboard.id().protocol_id(), kb_id);
+
+        const KEY_LEFTSHIFT: u32 = 42;
+        const KEY_A: u32 = 30;
+        // Repeat of an unpressed key is ignored.
+        state.on_cmd(InputCmd::KeyRepeat { code: KEY_A });
+        assert!(key_requests(&mut peer).is_empty());
+
+        // Press Shift + A, then repeat both: only A pulses.
+        state.on_cmd(InputCmd::Key {
+            code: KEY_LEFTSHIFT,
+            pressed: true,
+        });
+        state.on_cmd(InputCmd::Key {
+            code: KEY_A,
+            pressed: true,
+        });
+        key_requests(&mut peer);
+
+        state.on_cmd(InputCmd::KeyRepeat {
+            code: KEY_LEFTSHIFT,
+        });
+        state.on_cmd(InputCmd::KeyRepeat { code: KEY_A });
+        assert_eq!(
+            key_requests(&mut peer),
+            vec![(kb_id, KEY_A, false), (kb_id, KEY_A, true)]
+        );
+        assert!(state.pressed_keys.contains(&KEY_A));
+
+        // Release A; subsequent late repeat is ignored.
+        state.on_cmd(InputCmd::Key {
+            code: KEY_A,
+            pressed: false,
+        });
+        key_requests(&mut peer);
+        state.on_cmd(InputCmd::KeyRepeat { code: KEY_A });
+        assert!(key_requests(&mut peer).is_empty());
     }
 
     // 2560x1440 at scale 1.25 has a logical size of 2048x1152, which only
